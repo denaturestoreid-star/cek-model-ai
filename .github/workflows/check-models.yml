@@ -1,1 +1,68 @@
+# Simpan sebagai: .github/workflows/check-models.yml
+name: Check AI Models
 
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = tes model yang diisi | preset = tes model contoh di models.json | list = semua model yang terlihat oleh key | providers = daftar provider & link API key"
+        type: choice
+        options: [check, preset, list, providers]
+        default: check
+      provider:
+        description: "Provider (default untuk model tanpa prefix; dipakai juga di mode preset & list)"
+        type: choice
+        options: [all, gemini, claude, openai, groq, deepseek, mistral, xai, openrouter, together, cerebras]
+        default: gemini
+      models:
+        description: "Mode check: satu/banyak model, pisah koma. Contoh: gemini-2.5-flash,claude:claude-haiku-5-5"
+        type: string
+        required: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
+      XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      TOGETHER_API_KEY: ${{ secrets.TOGETHER_API_KEY }}
+      CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+      MODE: ${{ inputs.mode }}
+      PROVIDER: ${{ inputs.provider }}
+      MODELS: ${{ inputs.models }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Jalankan
+        run: |
+          case "$MODE" in
+            check)
+              if [ -z "$MODELS" ]; then echo "::error::Mode check butuh input 'models'"; exit 1; fi
+              python check_models.py --provider "$PROVIDER" --models "$MODELS" ;;
+            preset)    python check_models.py --preset "$PROVIDER" ;;
+            list)      python check_models.py --list "$PROVIDER" --json models_found.json ;;
+            providers) python check_models.py --providers ;;
+          esac
+
+      - name: Simpan models_found.json
+        if: env.MODE == 'list' && hashFiles('models_found.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: models_found
+          path: models_found.json
+
+      - name: Link untuk cek model lain
+        if: always()
+        run: |
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Cek model lain?** [Run workflow lagi](${{ github.server_url }}/${{ github.repository }}/actions/workflows/check-models.yml). Selesai? Tutup saja halaman ini." >> "$GITHUB_STEP_SUMMARY"
