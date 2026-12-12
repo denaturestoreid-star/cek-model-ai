@@ -5,19 +5,32 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "check = tes model yang diisi | preset = tes model contoh di models.json | list = semua model yang terlihat oleh key | providers = daftar provider & link API key"
+        description: "discover = list model lalu langsung dicek (tanpa file) | check = model yang kamu ketik | from-file = cek dari models_found.json di repo | preset = model contoh | list = daftar model saja | providers = provider & link API key"
         type: choice
-        options: [check, preset, list, providers]
-        default: check
+        options: [discover, check, from-file, preset, list, providers]
+        default: discover
       provider:
-        description: "Provider (default untuk model tanpa prefix; dipakai juga di mode preset & list)"
+        description: "Provider (all = semua yang key-nya ada)"
         type: choice
         options: [all, gemini, claude, openai, groq, deepseek, mistral, xai, openrouter, together, cerebras]
         default: gemini
+      task:
+        description: "ping = tes singkat | naskah = model diminta menulis naskah pendek"
+        type: choice
+        options: [naskah, ping]
+        default: naskah
       models:
-        description: "Mode check: satu/banyak model, pisah koma. Contoh: gemini-2.5-flash,claude:claude-haiku-5-5"
+        description: "Mode check: model yang dicek, pisah koma. Contoh: gemini-2.5-flash,claude:claude-haiku-5-5"
         type: string
         required: false
+      match:
+        description: "Mode discover/from-file: filter nama model, pisah koma. Contoh: flash,haiku,mini (kosong = semua)"
+        type: string
+        required: false
+      limit:
+        description: "Maks model dicek per provider (0 = semua)"
+        type: string
+        default: "10"
 
 jobs:
   check:
@@ -35,7 +48,10 @@ jobs:
       CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
       MODE: ${{ inputs.mode }}
       PROVIDER: ${{ inputs.provider }}
+      TASK: ${{ inputs.task }}
       MODELS: ${{ inputs.models }}
+      MATCH: ${{ inputs.match }}
+      LIMIT: ${{ inputs.limit }}
     steps:
       - uses: actions/checkout@v4
 
@@ -46,16 +62,26 @@ jobs:
       - name: Jalankan
         run: |
           case "$MODE" in
+            discover)
+              python check_models.py --list "$PROVIDER" --json models_found.json --check-listed \
+                --match "$MATCH" --limit "$LIMIT" --task "$TASK" ;;
             check)
               if [ -z "$MODELS" ]; then echo "::error::Mode check butuh input 'models'"; exit 1; fi
-              python check_models.py --provider "$PROVIDER" --models "$MODELS" ;;
-            preset)    python check_models.py --preset "$PROVIDER" ;;
-            list)      python check_models.py --list "$PROVIDER" --json models_found.json ;;
-            providers) python check_models.py --providers ;;
+              python check_models.py --provider "$PROVIDER" --models "$MODELS" --task "$TASK" ;;
+            from-file)
+              if [ ! -f models_found.json ]; then echo "::error::models_found.json belum ada di repo. Pakai mode discover, atau commit file itu ke root repo."; exit 1; fi
+              python check_models.py --from-found models_found.json --provider "$PROVIDER" \
+                --match "$MATCH" --limit "$LIMIT" --task "$TASK" ;;
+            preset)
+              python check_models.py --preset "$PROVIDER" --task "$TASK" ;;
+            list)
+              python check_models.py --list "$PROVIDER" --json models_found.json ;;
+            providers)
+              python check_models.py --providers ;;
           esac
 
       - name: Simpan models_found.json
-        if: env.MODE == 'list' && hashFiles('models_found.json') != ''
+        if: always() && hashFiles('models_found.json') != '' && (env.MODE == 'list' || env.MODE == 'discover')
         uses: actions/upload-artifact@v4
         with:
           name: models_found
