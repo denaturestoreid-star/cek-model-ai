@@ -1,20 +1,27 @@
 #!/usr/bin/env python3
-"""Cek model AI: bisa dipakai atau tidak, dan petunjuk free / berbayar.
+"""Cek model AI: bisa dipakai atau tidak (termasuk tes bikin naskah), plus petunjuk free / berbayar.
 
 Tanpa dependensi tambahan (library standar Python 3.9+).
 Daftar provider, env var key, dan contoh model ada di models.json (bisa kamu edit).
 
 Contoh:
-  python check_models.py --providers                       # daftar provider + link ambil API key
-  python check_models.py --list all --json models_found.json   # semua model yang terlihat oleh key kamu
-  python check_models.py --preset gemini                   # cek model contoh di models.json
-  python check_models.py --preset all                      # semua provider yang key-nya ada
-  python check_models.py --models "gemini:gemini-2.5-flash,claude:claude-haiku-5-5"
-  python check_models.py --provider groq --models "llama-3.3-70b-versatile"
-  python check_models.py --interactive                     # masukkan model -> cek -> lanjut / exit
+  python check_models.py --providers                         # provider + link ambil API key
+  python check_models.py --list all --json models_found.json # simpan semua model yang terlihat oleh key
 
-Kolom BIAYA hanya petunjuk (dari bukti error API atau models.json). Tidak ada API
-yang menyatakan langsung "gratis"; cek halaman pricing resmi provider.
+  # List lalu langsung cek di satu run (tanpa download/upload file):
+  python check_models.py --list gemini --check-listed --match flash --limit 10 --task naskah
+
+  # Cek dari file models_found.json yang sudah ada:
+  python check_models.py --from-found models_found.json --provider groq --limit 10 --task naskah
+
+  python check_models.py --preset gemini                     # model contoh di models.json
+  python check_models.py --models "gemini:gemini-2.5-flash,claude:claude-haiku-5-5" --task naskah
+  python check_models.py --interactive                       # masukkan model -> cek -> lanjut / exit
+
+--task ping   : tes singkat (default), cukup model merespons.
+--task naskah : minta model menulis naskah pendek; dianggap bisa dipakai hanya kalau teksnya keluar.
+
+Kolom BIAYA hanya petunjuk (dari bukti error API atau models.json). Cek pricing resmi provider.
 """
 import argparse
 import json
@@ -26,15 +33,24 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-TIMEOUT = 30
-PROMPT = "Reply with the single word: pong"
+TIMEOUT = 60
 HERE = Path(__file__).resolve().parent
+
+PING_PROMPT = "Reply with the single word: pong"
+NASKAH_PROMPT = ("Tulis naskah narasi singkat (2-3 kalimat) dalam bahasa Indonesia "
+                 "tentang rutinitas pagi yang sederhana.")
+SETTINGS = {"prompt": PING_PROMPT, "max_tokens": 16, "task": "ping"}
+
+# Kata kunci model yang bukan model teks/chat, dilewati saat cek dari hasil list
+NON_CHAT = ["embed", "tts", "whisper", "image", "imagen", "veo", "moderation", "transcribe",
+            "audio", "realtime", "rerank", "guard", "dall-e", "speech", "sora"]
 
 PROVIDERS = {}
 ALIASES = {}
 
 LABELS = {
     "USABLE": "BISA DIPAKAI",
+    "EMPTY": "OK TAPI TEKS KOSONG",
     "NO_CREDIT": "TIDAK ADA KREDIT/SALDO",
     "FREE_TIER_NO": "TIDAK ADA FREE TIER",
     "RATE_LIMITED": "KENA LIMIT (key OK)",
@@ -124,20 +140,34 @@ def list_models(cfg, key):
 def call_model(cfg, key, model):
     base = cfg["base_url"].rstrip("/")
     t = cfg["type"]
+    prompt, max_tokens = SETTINGS["prompt"], SETTINGS["max_tokens"]
     if t == "openai":
         return http_json(
             "POST", f"{base}/chat/completions", {"Authorization": f"Bearer {key}"},
-            {"model": model, "messages": [{"role": "user", "content": PROMPT}],
-             cfg.get("tokens_param", "max_tokens"): 16})
+            {"model": model, "messages": [{"role": "user", "content": prompt}],
+             cfg.get("tokens_param", "max_tokens"): max_tokens})
     if t == "anthropic":
         return http_json(
             "POST", f"{base}/messages",
             {"x-api-key": key, "anthropic-version": "2023-06-01"},
-            {"model": model, "max_tokens": 16,
-             "messages": [{"role": "user", "content": PROMPT}]})
+            {"model": model, "max_tokens": max_tokens,
+             "messages": [{"role": "user", "content": prompt}]})
     return http_json(
         "POST", f"{base}/models/{model}:generateContent", {"x-goog-api-key": key},
-        {"contents": [{"parts": [{"text": PROMPT}]}]})
+        {"contents": [{"parts": [{"text": prompt}]}]})
+
+
+def extract_text(ptype, payload):
+    try:
+        if ptype == "openai":
+            msg = payload["choices"][0]["message"]
+            return (msg.get("content") or "").strip()
+        if ptype == "anthropic":
+            return "".join(b.get("text", "") for b in payload.get("content", [])).strip()
+        parts = payload["candidates"][0]["content"].get("parts", [])
+        return "".join(p.get("text", "") for p in parts).strip()
+    except Exception:
+        return ""
 
 
 # ---------------------------------------------------------------- klasifikasi
@@ -167,7 +197,7 @@ def classify(ptype, code, payload):
         if "insufficient_quota" in blob or ("billing" in low and ptype == "openai"):
             return "NO_CREDIT", short
         return "RATE_LIMITED", short
-    if code == 400 and ("credit balance" in low or "insufficient" in low and "balance" in low):
+    if code == 400 and ("credit balance" in low or ("insufficient" in low and "balance" in low)):
         return "NO_CREDIT", short
     return ("BAD_REQUEST" if code == 400 else "ERROR"), f"HTTP {code}: {short}"
 
@@ -215,6 +245,13 @@ def check_one(provider, model):
     code, payload = call_model(cfg, key, model)
     ms = int((time.time() - t0) * 1000)
     status, detail = classify(cfg["type"], code, payload)
+    if status == "USABLE" and SETTINGS["task"] != "ping":
+        text = extract_text(cfg["type"], payload)
+        if text:
+            detail = "teks: " + " ".join(text.split())[:80]
+        else:
+            status = "EMPTY"
+            detail = "respons 200 tapi teks kosong (model reasoning? coba --max-tokens lebih besar)"
     return {"provider": provider, "model": model, "status": status, "http": code or "-",
             "ms": ms, "cost": cost_info(cfg, model, status), "detail": detail}
 
@@ -235,7 +272,8 @@ def print_rows(rows):
     for r in rows:
         if r["detail"]:
             print(f"  - {r['provider']}:{r['model']} -> {r['detail']}")
-    print()
+    ok = sum(1 for r in rows if r["status"] == "USABLE")
+    print(f"\nRingkas: {ok} bisa dipakai dari {len(rows)} yang dicek\n")
 
 
 def append_summary(text):
@@ -248,7 +286,9 @@ def append_summary(text):
 def write_summary(rows):
     if not rows:
         return
-    lines = ["### Hasil cek model", "",
+    ok = [r for r in rows if r["status"] == "USABLE"]
+    lines = [f"### Hasil cek model (tes: {SETTINGS['task']})", "",
+             f"**{len(ok)} bisa dipakai dari {len(rows)} yang dicek**", "",
              "| Provider | Model | Status | HTTP | ms | Biaya |",
              "|---|---|---|---|---|---|"]
     for r in rows:
@@ -257,12 +297,15 @@ def write_summary(rows):
                      f"{r['http']} | {r['ms']} | {r['cost']} |")
     notes = [f"- `{r['provider']}:{r['model']}`: {r['detail']}" for r in rows if r["detail"]]
     if notes:
-        lines += ["", "**Detail error**", ""] + notes
+        lines += ["", "**Detail**", ""] + notes
     lines += ["", "_Kolom Biaya = petunjuk, bukan jaminan. Cek halaman pricing resmi provider._", ""]
     append_summary("\n".join(lines))
 
 
 def run_specs(specs):
+    if not specs:
+        print("Tidak ada model yang cocok untuk dicek.")
+        return []
     rows = [check_one(p, m) for p, m in specs]
     print_rows(rows)
     write_summary(rows)
@@ -276,11 +319,33 @@ def preset_specs(name):
     return [(n, m) for n in names for m in PROVIDERS[n].get("models", [])]
 
 
+def specs_from_found(found, provider=None, match=None, limit=20, include_all=False):
+    pats = [m.strip().lower() for m in (match or "").split(",") if m.strip()]
+    specs = []
+    for prov, ids in found.items():
+        if prov not in PROVIDERS or (provider and prov != provider):
+            continue
+        sel = []
+        for i in ids:
+            low = i.lower()
+            if pats and not any(p in low for p in pats):
+                continue
+            if not include_all and any(x in low for x in NON_CHAT):
+                continue
+            sel.append(i)
+        if limit and len(sel) > limit:
+            print(f"[{prov}] {len(sel)} model cocok, hanya {limit} pertama yang dicek (atur --limit, 0 = semua)")
+            sel = sel[:limit]
+        specs += [(prov, i) for i in sel]
+    return specs
+
+
 def do_list(name, json_out):
+    """Return (exit_code, found_dict)."""
     names = [n for n in PROVIDERS if get_key(PROVIDERS[n])] if name == "all" else [name]
     if not names:
         print("Tidak ada API key yang diset untuk provider mana pun.")
-        return 2
+        return 2, {}
     found, rc = {}, 0
     for n in names:
         cfg = PROVIDERS[n]
@@ -305,7 +370,7 @@ def do_list(name, json_out):
         append_summary("### Model yang terlihat oleh API key\n\n" + "\n".join(
             f"**{n}** ({len(ids)})\n\n" + "\n".join(f"- `{i}`" for i in ids) + "\n"
             for n, ids in found.items()))
-    return rc
+    return (0 if found else rc), found
 
 
 def show_providers():
@@ -341,9 +406,6 @@ def interactive(default_provider):
             break
         if choice != "1":
             break
-    if all_rows:
-        print("Rekap semua yang dicek:\n")
-        print_rows(all_rows)
     return all_rows
 
 
@@ -351,10 +413,18 @@ def main():
     ap = argparse.ArgumentParser(description="Cek model AI")
     ap.add_argument("--config", default=str(HERE / "models.json"), help="path models.json")
     ap.add_argument("--models", help="model, pisah koma/spasi. Format: model atau provider:model")
-    ap.add_argument("--provider", help="provider default untuk model tanpa prefix")
+    ap.add_argument("--provider", help="provider default / filter provider")
     ap.add_argument("--preset", help="cek model contoh dari models.json: nama provider atau 'all'")
     ap.add_argument("--list", dest="list_name", help="tampilkan model yang terlihat oleh key: provider atau 'all'")
     ap.add_argument("--json", dest="json_out", help="simpan hasil --list ke file JSON")
+    ap.add_argument("--check-listed", action="store_true", help="setelah --list, langsung cek model hasilnya")
+    ap.add_argument("--from-found", help="cek model dari file hasil --list (mis. models_found.json)")
+    ap.add_argument("--match", default="", help="filter nama model (substring, pisah koma), mis. flash,haiku")
+    ap.add_argument("--limit", type=int, default=20, help="maks model per provider yang dicek (0 = semua)")
+    ap.add_argument("--include-all", action="store_true", help="jangan lewati model non-chat (embedding, tts, dll)")
+    ap.add_argument("--task", choices=["ping", "naskah"], default="ping", help="jenis tes")
+    ap.add_argument("--prompt", help="prompt sendiri untuk tes (menimpa --task)")
+    ap.add_argument("--max-tokens", type=int, help="batas token jawaban tes")
     ap.add_argument("--providers", action="store_true", help="daftar provider + link API key")
     ap.add_argument("--interactive", action="store_true", help="mode interaktif (lanjut / exit)")
     ap.add_argument("--fail-on-unusable", action="store_true", help="exit 1 jika ada model tidak bisa dipakai")
@@ -366,28 +436,48 @@ def main():
         print(f"Gagal membaca {args.config}: {e}")
         return 2
 
+    SETTINGS["task"] = args.task
+    if args.task == "naskah":
+        SETTINGS.update(prompt=NASKAH_PROMPT, max_tokens=300)
+    if args.prompt:
+        SETTINGS.update(prompt=args.prompt, max_tokens=300, task="custom")
+    if args.max_tokens:
+        SETTINGS["max_tokens"] = args.max_tokens
+
     def norm(name):
-        if not name:
-            return None
         n = ALIASES.get(name.lower()) or (name.lower() if name.lower() == "all" else None)
         if not n:
             print(f"Provider tidak dikenal: {name}. Pilihan: {', '.join(PROVIDERS)}, all")
             sys.exit(2)
         return n
 
-    provider = norm(args.provider) if args.provider and args.provider.lower() != "all" else None
+    provider = None
+    if args.provider and args.provider.lower() != "all":
+        provider = norm(args.provider)
 
     if args.providers:
         show_providers()
         return 0
-    if args.list_name:
-        return do_list(norm(args.list_name), args.json_out)
 
-    if args.interactive:
+    rows = []
+    if args.list_name:
+        rc, found = do_list(norm(args.list_name), args.json_out)
+        if not args.check_listed:
+            return rc
+        if not found:
+            return rc
+        rows = run_specs(specs_from_found(found, provider, args.match, args.limit, args.include_all))
+    elif args.from_found:
+        try:
+            found = json.loads(Path(args.from_found).read_text(encoding="utf-8"))
+        except Exception as e:
+            print(f"Gagal membaca {args.from_found}: {e}")
+            return 2
+        rows = run_specs(specs_from_found(found, provider, args.match, args.limit, args.include_all))
+    elif args.interactive:
         rows = interactive(provider)
     elif args.preset:
-        specs = preset_specs(norm(args.preset))
-        rows = run_specs(specs)
+        rows = run_specs(preset_specs(norm(args.preset)))
     elif args.models:
         try:
             specs = parse_specs(args.models, provider)
